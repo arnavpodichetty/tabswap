@@ -16,7 +16,7 @@
       "kind": "group",
       "name": "Products",
       "children": [
-        { "path": "<PRODUCTS>/tabswap.app", "id": "47CB5DC4309AFC4900B23B2B", "type": "wrapper.application", "index": false },
+        { "path": "<PRODUCTS>/TabSwap.app", "id": "47CB5DC4309AFC4900B23B2B", "type": "wrapper.application", "index": false },
       ],
     },
   ],
@@ -24,7 +24,7 @@
     {
       "name": "tabswap",
       "id": "47CB5DC3309AFC4900B23B2B",
-      "product": "Products/tabswap.app",
+      "product": "Products/TabSwap.app",
       "product-type": "application",
       "build-phases": [
         "compile-sources",

@@ -11,6 +11,9 @@ import ApplicationServices
 nonisolated final class KeySwapper: @unchecked Sendable {
     private static let kTab: CGKeyCode = 48
     private static let kLeftCmd: CGKeyCode = 55
+    private static let kRightCmd: CGKeyCode = 54
+    private static let kLeftCtrl: CGKeyCode = 59
+    private static let kRightCtrl: CGKeyCode = 62
 
     /// Runs on the main thread whenever `isActive` changes.
     private let onStatusChange: @Sendable () -> Void
@@ -19,6 +22,7 @@ nonisolated final class KeySwapper: @unchecked Sendable {
     private let lock = NSLock()
     private var _enabled: Bool
     private var _active = false
+    private var _frontmostNeedsCtrlRelease = false
 
     // Touched only on the tap thread.
     private var runLoop: CFRunLoop!
@@ -27,6 +31,10 @@ nonisolated final class KeySwapper: @unchecked Sendable {
     /// True while Ctrl+Tab has been turned into Cmd+Tab and the app switcher is open.
     /// We hold a synthetic Cmd down until the user lets go of Ctrl.
     private var fakeCmdHeld = false
+    /// True while Cmd+Tab has been turned into Ctrl+Tab (browser tab switcher open).
+    /// MRU switchers (Firefox, Zen) commit the selected tab only when Control is released,
+    /// so we hold a synthetic Ctrl down until the user lets go of Cmd.
+    private var fakeCtrlHeld = false
 
     init(enabled: Bool, onStatusChange: @escaping @Sendable () -> Void) {
         _enabled = enabled
@@ -36,6 +44,21 @@ nonisolated final class KeySwapper: @unchecked Sendable {
     var isEnabled: Bool { lock.withLock { _enabled } }
     /// True when the tap exists, i.e. we have Accessibility permission and are intercepting keys.
     var isActive: Bool { lock.withLock { _active } }
+
+    /// Firefox-based browsers (Zen, Firefox, ...) only commit their most-recently-used tab
+    /// switcher when they see Control released, so for them Cmd+Tab also holds a fake Ctrl
+    /// until Cmd is let go. Other browsers (Arc, Chrome, Safari) work from the Tab key's
+    /// flags alone and get the plain swap.
+    private static let ctrlReleaseBundlePrefixes = [
+        "app.zen-browser.", "org.mozilla.", "one.ablaze.floorp", "io.gitlab.librewolf", "net.waterfox.",
+    ]
+
+    /// Called from the main thread whenever the frontmost app changes.
+    func frontmostAppChanged(bundleID: String?) {
+        let needs = bundleID.map { id in Self.ctrlReleaseBundlePrefixes.contains { id.hasPrefix($0) } } ?? false
+        lock.withLock { _frontmostNeedsCtrlRelease = needs }
+    }
+    private var frontmostNeedsCtrlRelease: Bool { lock.withLock { _frontmostNeedsCtrlRelease } }
 
     // MARK: Called from the main thread
 
@@ -59,13 +82,13 @@ nonisolated final class KeySwapper: @unchecked Sendable {
     func setEnabled(_ on: Bool) {
         lock.withLock { _enabled = on }
         perform { [self] in
-            if !on { releaseFakeCmd() }
+            if !on { releaseFakeKeys() }
             if let tap { CGEvent.tapEnable(tap: tap, enable: on) }
         }
     }
 
     /// Re-check everything now (after wake from sleep, user switch, etc).
-    func checkNow() { perform { [self] in healthCheck() } }
+    func checkNow() { perform { [self] in healthCheck(mayHaveMissedEvents: true) } }
 
     /// Called on quit: make sure no fake Cmd is left held down.
     func stop() {
@@ -81,16 +104,24 @@ nonisolated final class KeySwapper: @unchecked Sendable {
 
     // MARK: Tap thread
 
-    private func healthCheck() {
+    /// Runs every second, and right away after wake / user switch (`mayHaveMissedEvents`).
+    private func healthCheck(mayHaveMissedEvents: Bool = false) {
+        var missed = mayHaveMissedEvents
         // Permission revoked, or macOS invalidated the tap: throw it away and rebuild.
         if let tap, !CFMachPortIsValid(tap) || !AXIsProcessTrusted() { teardown() }
         if tap == nil { createTap() }
 
         if let tap {
             let want = isEnabled
-            if CGEvent.tapIsEnabled(tap: tap) != want { CGEvent.tapEnable(tap: tap, enable: want) }
+            if CGEvent.tapIsEnabled(tap: tap) != want {
+                CGEvent.tapEnable(tap: tap, enable: want)
+                missed = true
+            }
         }
-        releaseFakeCmdIfCtrlIsUp()
+        // While the tap is running it sees the real Cmd/Ctrl release and lets go of the
+        // fake key itself, so only second-guess it when it may have missed that release.
+        // (Checking every second closed browser tab switchers while Cmd was still held.)
+        if missed { releaseFakeKeysIfPhysicalKeyIsUp() }
         setActive(tap != nil)
     }
 
@@ -119,7 +150,7 @@ nonisolated final class KeySwapper: @unchecked Sendable {
     }
 
     private func teardown() {
-        releaseFakeCmd()
+        releaseFakeKeys()
         if let tap {
             CGEvent.tapEnable(tap: tap, enable: false)
             CFMachPortInvalidate(tap)
@@ -144,7 +175,7 @@ nonisolated final class KeySwapper: @unchecked Sendable {
         // We may have missed Ctrl being released while disabled, so check for that too.
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             if let tap, isEnabled { CGEvent.tapEnable(tap: tap, enable: true) }
-            releaseFakeCmdIfCtrlIsUp()
+            releaseFakeKeysIfPhysicalKeyIsUp()
             return pass
         }
 
@@ -165,6 +196,21 @@ nonisolated final class KeySwapper: @unchecked Sendable {
             return pass
         }
 
+        if fakeCtrlHeld {
+            // User let go of Cmd -> let go of our fake Ctrl so the browser commits the tab.
+            if type == .flagsChanged && !flags.contains(.maskCommand) {
+                releaseFakeCtrl()
+                return pass
+            }
+            // While the tab switcher is open, the held Cmd acts as Ctrl for every key, so
+            // repeated Tab / Shift+Tab keep cycling, and pressing Shift doesn't make the
+            // browser think Ctrl was released.
+            flags.remove(.maskCommand)
+            flags.insert(.maskControl)
+            event.flags = flags
+            return pass
+        }
+
         guard type == .keyDown || type == .keyUp,
               CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode)) == Self.kTab
         else { return pass }
@@ -179,36 +225,66 @@ nonisolated final class KeySwapper: @unchecked Sendable {
             // Cmd+Tab -> Ctrl+Tab (next browser tab)
             flags.remove(.maskCommand)
             flags.insert(.maskControl)
+            if type == .keyDown && frontmostNeedsCtrlRelease {
+                fakeCtrlHeld = true
+                postModifier(Self.kLeftCtrl, .maskControl, down: true)
+            }
         } else {
             // Ctrl+Tab -> Cmd+Tab (app switcher)
             flags.remove(.maskControl)
             flags.insert(.maskCommand)
             if type == .keyDown {
                 fakeCmdHeld = true
-                postCmd(down: true)
+                postModifier(Self.kLeftCmd, .maskCommand, down: true)
             }
         }
         event.flags = flags
         return pass
     }
 
-    /// Backstop against a stuck Cmd key: if the physical Ctrl key isn't held, release.
-    private func releaseFakeCmdIfCtrlIsUp() {
-        if fakeCmdHeld && !CGEventSource.flagsState(.hidSystemState).contains(.maskControl) {
-            releaseFakeCmd()
-        }
+    /// Backstop against stuck keys: release a fake modifier whose physical
+    /// counterpart (Ctrl for the fake Cmd, Cmd for the fake Ctrl) isn't held anymore.
+    /// Checks the actual keys, not the modifier flags: posting our fake modifier rewrites
+    /// the system's flags (the fake Ctrl's flags say Cmd is up), which would make this
+    /// release the fake key about a second after it was pressed. We never post the
+    /// keys checked here, so their state is always the physical one.
+    private func releaseFakeKeysIfPhysicalKeyIsUp() {
+        if fakeCmdHeld && !Self.isDown(Self.kLeftCtrl, Self.kRightCtrl) { releaseFakeCmd() }
+        if fakeCtrlHeld && !Self.isDown(Self.kLeftCmd, Self.kRightCmd) { releaseFakeCtrl() }
+    }
+
+    private static func isDown(_ keys: CGKeyCode...) -> Bool {
+        keys.contains { CGEventSource.keyState(.hidSystemState, key: $0) }
+    }
+
+    private func releaseFakeKeys() {
+        releaseFakeCmd()
+        releaseFakeCtrl()
     }
 
     private func releaseFakeCmd() {
         guard fakeCmdHeld else { return }
         fakeCmdHeld = false
-        postCmd(down: false)
+        postModifier(Self.kLeftCmd, .maskCommand, down: false)
     }
 
-    /// Posted below our HID-level tap, so we never see our own synthetic events.
-    private func postCmd(down: Bool) {
-        let e = CGEvent(keyboardEventSource: nil, virtualKey: Self.kLeftCmd, keyDown: down)
-        e?.flags = down ? .maskCommand : []
-        e?.post(tap: .cgSessionEventTap)
+    private func releaseFakeCtrl() {
+        guard fakeCtrlHeld else { return }
+        fakeCtrlHeld = false
+        postModifier(Self.kLeftCtrl, .maskControl, down: false)
+    }
+
+    /// Press or release a modifier the way a real keyboard does: a flagsChanged event whose
+    /// flags say whether it's now down. Other held modifiers (e.g. Shift) are kept so the
+    /// app doesn't see them released. Posted below our HID-level tap, so we never see our
+    /// own synthetic events.
+    private func postModifier(_ key: CGKeyCode, _ mask: CGEventFlags, down: Bool) {
+        guard let e = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: down) else { return }
+        var flags = CGEventSource.flagsState(.hidSystemState)
+            .intersection([.maskShift, .maskAlternate])
+        if down { flags.insert(mask) }
+        e.type = .flagsChanged
+        e.flags = flags
+        e.post(tap: .cgSessionEventTap)
     }
 }

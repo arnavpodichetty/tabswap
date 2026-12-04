@@ -147,6 +147,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
 
+        // Tell the swapper which app is in front (some browsers need extra handling).
+        swapper.frontmostAppChanged(bundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
+        ws.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            MainActor.assumeIsolated { self?.swapper.frontmostAppChanged(bundleID: app?.bundleIdentifier) }
+        }
+
         statusItem.isVisible = true
         if iconHidden { scheduleHide(after: 5) }
         refresh()
